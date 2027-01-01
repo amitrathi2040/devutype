@@ -18,7 +18,7 @@ jobs:
       - name: Send release status to Slack
         env:
           RELEASE_REPOSITORY: ${{ github.repository }}
-          RELEASE_CONFIG: "{\"branch\":\"master\",\"events\":[\"push\"],\"deployments\":[{\"path\":\".github/workflows/azure-static-web-apps.yml\",\"workflow\":\"Azure Static Web Apps CI/CD\",\"job\":\"Build and Deploy Job\",\"target\":\"DevuType production (azure-static-web-apps.yml)\"},{\"path\":\".github/workflows/azure-static-web-apps-mango-mud-0b62b8d10.yml\",\"workflow\":\"Azure Static Web Apps CI/CD\",\"job\":\"Build and Deploy Job\",\"target\":\"DevuType mango-mud-0b62b8d10 production\"}]}"
+          RELEASE_CONFIG: "{\"branch\":\"master\",\"events\":[\"push\"],\"deployments\":[{\"path\":\".github/workflows/azure-static-web-apps.yml\",\"workflow\":\"Azure Static Web Apps CI/CD\",\"job\":\"Build and Deploy Job\",\"target\":\"DevuType production\"}]}"
           GH_TOKEN: ${{ github.token }}
           RELEASE_SLACK_WEBHOOK: ${{ secrets.RELEASE_SLACK_WEBHOOK }}
         run: |
