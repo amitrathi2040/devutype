@@ -12,6 +12,10 @@ Actions secret `RELEASE_SLACK_WEBHOOK`. Never paste it into chat, issues, code o
 logs. Merge the observer to the default branch and enable Actions; this change
 does not configure a webhook or perform live delivery.
 
+Each production release posts short cards to the release channel in sequence:
+kicked off (who and when), waiting for approval (an Approve button that opens
+the run), deployment running, and the final outcome with finish time and
+duration. A failed earlier job is reported as blocked before deployment.
 Start messages mean the pipeline is running, not that upload has begun. Outcome
 messages identify the target, commit, attempt and Actions link; skipped or
 missing deployment jobs are not success. Notification errors fail only the
