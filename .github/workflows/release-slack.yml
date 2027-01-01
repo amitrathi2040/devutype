@@ -173,6 +173,32 @@ jobs:
                       f"{minutes}m {seconds}s" if minutes else f"{seconds}s")
 
 
+          MERGE = re.compile(r"Merge pull request #(\d{1,7}) from \S+")
+          SQUASH = re.compile(r".*\(#(\d{1,7})\)")
+
+
+          def change(message):
+              """Return {title, pr} for a commit message; pr is None when no PR is named."""
+              lines = [line.strip() for line in str(message).splitlines() if line.strip()]
+              if not lines:
+                  return None
+              merge = MERGE.fullmatch(lines[0])
+              if merge:
+                  return {"title": lines[1] if len(lines) > 1 else lines[0], "pr": int(merge[1])}
+              squash = SQUASH.fullmatch(lines[0])
+              return {"title": lines[0], "pr": int(squash[1]) if squash else None}
+
+
+          def change_link(repo, item, sha=None, limit=180):
+              """Slack link to the change's PR (or commit); the label is escaped text."""
+              label = text(item["title"], limit)
+              if type(item.get("pr")) is int and item["pr"] > 0:
+                  return f"<https://github.com/{repo}/pull/{item['pr']}|{label}>"
+              if sha:
+                  return f"<https://github.com/{repo}/commit/{sha}|{label}>"
+              return label
+
+
           def matching_deployment(run, repo, config):
               if (run["head_repository"]["full_name"] != repo
                       or run["head_branch"] != config["branch"]
@@ -196,6 +222,7 @@ jobs:
 
           BLOCKING = {"failure", "timed_out", "startup_failure", "action_required"}
           FAILED = {"failure", "timed_out", "action_required", "stale", "startup_failure"}
+          STEP_FAILED = {"failure", "timed_out", "startup_failure"}
           JOB_DONE = {"success": "✅", "failure": "❌", "timed_out": "❌", "startup_failure": "❌",
                       "action_required": "⚠️", "stale": "⚠️", "cancelled": "🚫", "skipped": "⏭",
                       "neutral": "✅"}
@@ -247,7 +274,12 @@ jobs:
                   took = duration(started, finished)
                   icon = JOB_DONE.get(result, "⚠️")
                   label = f"*{name}*" if icon == "❌" else name
-                  return f"{icon} {label}" + (f" · {took}" if took else "")
+                  steps = job.get("steps") if isinstance(job.get("steps"), list) else []
+                  failed = next((step for step in steps if isinstance(step, dict)
+                                 and step.get("conclusion") in STEP_FAILED
+                                 and isinstance(step.get("name"), str)), None) if icon == "❌" else None
+                  where = f" · failed at *{text(failed['name'], 80)}*" if failed else ""
+                  return f"{icon} {label}{where}" + (f" · {took}" if took else "")
               if status == "waiting":
                   return f"✋ *{name}* · waiting for approval"
               if status == "in_progress":
@@ -299,8 +331,16 @@ jobs:
               elif current in {"failed", "blocked", "attention", "unconfirmed"}:
                   button.update(text={"type": "plain_text", "text": "See what failed"}, style="danger")
 
-              title = text(run.get("display_title") or "Untitled change")
-              summary = [f"*{title}*", f"{text(run['head_branch'], 60)} @ {short} → {text(deployment['target'], 60)}"]
+              head = (run.get("head_commit") or {}).get("message") \
+                  if isinstance(run.get("head_commit"), dict) else None
+              shipping = (change(head or run.get("display_title") or "")
+                          or {"title": "Untitled change", "pr": None})
+              summary = [f"*What's shipping:* {change_link(repo, shipping, sha)}",
+                         f"{text(run['head_branch'], 60)} @ {short} → {text(deployment['target'], 60)}"]
+              baseline = context.get("baseline") or ""
+              if re.fullmatch(r"[a-fA-F0-9]{40}", baseline) and baseline != sha:
+                  summary.append(f"<https://github.com/{repo}/compare/{baseline}...{sha}|All changes>"
+                                 f" since the last release ({baseline[:7]})")
               ahead = (context.get("ahead") or "")[:7]
               if current == "queued" and ahead:
                   summary.append(f"Waiting for {ahead} to finish releasing")
@@ -314,6 +354,7 @@ jobs:
                         if not (job.get("conclusion") == "skipped" and job is not deploy)]
 
               blocks = [
+                  {"type": "header", "text": {"type": "plain_text", "text": f"📦 {name}"}},
                   {"type": "section", "text": {"type": "mrkdwn", "text": f"*{headline}*"}},
                   {"type": "section", "text": {"type": "mrkdwn", "text": "\n".join(summary)},
                    "accessory": button},
@@ -321,7 +362,7 @@ jobs:
               ]
               shipped = context.get("shipped") or []
               if len(shipped) > 1:
-                  lines = [f"• {text(item, 90)}" for item in shipped[:6]]
+                  lines = [f"• {change_link(repo, item, limit=90)}" for item in shipped[:6]]
                   if len(shipped) > 6:
                       lines.append(f"…and {len(shipped) - 6} more")
                   blocks.append({"type": "section", "text": {
@@ -334,7 +375,8 @@ jobs:
               else:
                   footer.append("this message updates itself")
               blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": " · ".join(footer)}]})
-              return current, {"text": headline, "blocks": blocks}
+              # Notifications from several repositories share a channel; lead with the repository.
+              return current, {"text": f"{name} · {headline}", "blocks": blocks}
 
 
           def deployed(client, repo, deployment, run):
@@ -368,17 +410,18 @@ jobs:
                   baseline = next((item for item in reversed(earlier[-5:])
                                    if deployed(client, repo, deployment, item)), None)
                   if baseline and baseline.get("head_sha") != sha:
+                      context["baseline"] = baseline["head_sha"]
                       try:
                           commits = client.commits(repo, baseline["head_sha"], sha)
                       except NotificationError:
                           commits = []
-                      titles = [
-                          commit["commit"]["message"].splitlines()[0] for commit in commits
+                      changes = [
+                          change(commit["commit"]["message"]) for commit in commits
                           if isinstance(commit, dict) and isinstance(commit.get("commit"), dict)
                           and isinstance(commit["commit"].get("message"), str)
                           and commit["commit"]["message"].strip()][::-1]
-                      if titles:
-                          context["shipped"] = titles
+                      if changes:
+                          context["shipped"] = changes
               return context
 
 
