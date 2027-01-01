@@ -4,9 +4,13 @@ on:
   workflow_run:
     workflows: ["Azure Static Web Apps CI/CD"]
     branches: ["master"]
-    types: [in_progress, completed]
+    types: [requested, in_progress, completed]
 permissions:
   actions: read
+  contents: read
+concurrency:
+  group: release-slack-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}
+  cancel-in-progress: false
 jobs:
   notify:
     if: >-
@@ -18,13 +22,19 @@ jobs:
       - name: Send release status to Slack
         env:
           RELEASE_REPOSITORY: ${{ github.repository }}
-          RELEASE_CONFIG: "{\"branch\":\"master\",\"events\":[\"push\"],\"deployments\":[{\"path\":\".github/workflows/azure-static-web-apps.yml\",\"workflow\":\"Azure Static Web Apps CI/CD\",\"job\":\"Build and Deploy Job\",\"target\":\"DevuType production\"}]}"
+          RELEASE_CONFIG: "{\"branch\":\"master\",\"events\":[\"push\"],\"deployments\":[{\"path\":\".github/workflows/azure-static-web-apps.yml\",\"workflow\":\"Azure Static Web Apps CI/CD\",\"job\":\"Build and Deploy Job\",\"target\":\"DevuType production\"}],\"slack_channel\":\"C0D12RR6BTR\"}"
           GH_TOKEN: ${{ github.token }}
-          RELEASE_SLACK_WEBHOOK: ${{ secrets.RELEASE_SLACK_WEBHOOK }}
+          RELEASE_SLACK_BOT_TOKEN: ${{ secrets.RELEASE_SLACK_BOT_TOKEN }}
         run: |
           python3 - <<'PY'
           #!/usr/bin/env python3
-          """Notify Slack about an explicitly selected production release workflow run."""
+          """Keep one live Slack "release train" card per production release workflow run.
+
+          The card is posted when the run is requested, edited in place while its jobs
+          progress, and finalized when the run completes. Each card carries Slack
+          message metadata ({repo, run_id, attempt}) so later events find and edit it
+          instead of posting again.
+          """
 
           from datetime import datetime, timezone
           import json
@@ -47,44 +57,42 @@ jobs:
                   raise NotificationError("Remote redirect refused")
 
 
+          EVENT_TYPE = "release_train"
+
+
           class Client:
-              def __init__(self, token):
+              def __init__(self, token, slack_token=""):
                   self.token = token
+                  self.slack_token = slack_token
                   self.opener = urllib.request.build_opener(NoRedirect)
 
-              def request(self, url, payload=None):
-                  headers = {"Content-Type": "application/json"}
-                  if payload is None:
-                      headers.update({
-                          "Authorization": f"Bearer {self.token}",
-                          "Accept": "application/vnd.github+json",
-                          "X-GitHub-Api-Version": "2022-11-28",
-                      })
+              def request(self, url, headers, payload=None):
                   request = urllib.request.Request(
                       url, None if payload is None else json.dumps(payload).encode(),
                       headers, method="GET" if payload is None else "POST",
                   )
                   try:
                       with self.opener.open(request, timeout=30) as response:
-                          if payload is None:
-                              return json.load(response)
-                          if response.read(1024).strip() != b"ok":
-                              raise NotificationError("Slack did not confirm delivery")
-                          return None
+                          return json.load(response)
                   except urllib.error.HTTPError as error:
                       raise NotificationError(f"Remote request failed: HTTP {error.code}") from None
                   except (urllib.error.URLError, TimeoutError, OSError, ValueError):
                       raise NotificationError("Remote transport or response failure") from None
 
-              def jobs(self, repo, run_id, attempt):
+              def github(self, path):
                   if not self.token:
                       raise NotificationError("Missing GitHub Actions read token")
+                  return self.request(f"https://api.github.com/repos/{path}", {
+                      "Authorization": f"Bearer {self.token}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  })
+
+              def jobs(self, repo, run_id, attempt):
                   rows = []
                   for page in range(1, 11):
-                      response = self.request(
-                          f"https://api.github.com/repos/{repo}/actions/runs/{run_id}"
-                          f"/attempts/{attempt}/jobs?per_page=100&page={page}"
-                      )
+                      response = self.github(
+                          f"{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100&page={page}")
                       batch = response.get("jobs") if isinstance(response, dict) else None
                       if not isinstance(batch, list) or any(not isinstance(job, dict) for job in batch):
                           raise NotificationError("GitHub returned invalid jobs")
@@ -93,18 +101,46 @@ jobs:
                           return rows
                   raise NotificationError("Job collection limit reached")
 
-              def send(self, webhook, payload):
-                  parsed = urllib.parse.urlsplit(webhook)
-                  if (parsed.scheme != "https" or parsed.netloc != "hooks.slack.com"
-                          or not re.fullmatch(r"/services/[A-Za-z0-9]+/[A-Za-z0-9]+/[A-Za-z0-9]+",
-                                              parsed.path)
-                          or parsed.query or parsed.fragment):
-                      raise NotificationError("Configure the RELEASE_SLACK_WEBHOOK repository secret")
-                  self.request(webhook, payload)
+              def run(self, repo, run_id):
+                  response = self.github(f"{repo}/actions/runs/{run_id}")
+                  if not isinstance(response, dict):
+                      raise NotificationError("GitHub returned an invalid run")
+                  return response
+
+              def runs(self, repo, branch):
+                  query = urllib.parse.urlencode({"branch": branch, "per_page": 30})
+                  response = self.github(f"{repo}/actions/runs?{query}")
+                  runs = response.get("workflow_runs") if isinstance(response, dict) else None
+                  if not isinstance(runs, list) or any(not isinstance(run, dict) for run in runs):
+                      raise NotificationError("GitHub returned invalid runs")
+                  return runs
+
+              def commits(self, repo, base, head):
+                  response = self.github(f"{repo}/compare/{base}...{head}?per_page=100")
+                  commits = response.get("commits") if isinstance(response, dict) else None
+                  if not isinstance(commits, list):
+                      raise NotificationError("GitHub returned an invalid comparison")
+                  return commits
+
+              def slack(self, method, payload=None, query=None):
+                  if not re.fullmatch(r"xoxb-[A-Za-z0-9-]+", self.slack_token or ""):
+                      raise NotificationError("Configure the RELEASE_SLACK_BOT_TOKEN repository secret")
+                  url = f"https://slack.com/api/{method}"
+                  if query:
+                      url += "?" + urllib.parse.urlencode(query)
+                  headers = {"Authorization": f"Bearer {self.slack_token}"}
+                  if payload is not None:
+                      headers["Content-Type"] = "application/json; charset=utf-8"
+                  response = self.request(url, headers, payload)
+                  if not isinstance(response, dict) or response.get("ok") is not True:
+                      error = response.get("error") if isinstance(response, dict) else None
+                      code = error if isinstance(error, str) and re.fullmatch(r"[a-z_]{1,60}", error) else "unknown"
+                      raise NotificationError(f"Slack refused {method}: {code}")
+                  return response
 
 
-          def text(value):
-              value = " ".join(str(value).split())[:180]
+          def text(value, limit=180):
+              value = " ".join(str(value).split())[:limit]
               return (value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
                       .translate(str.maketrans("", "", "*_`~|")))
 
@@ -120,12 +156,14 @@ jobs:
 
 
           def when(moment):
-              """Slack renders the date in each reader's own timezone; the fallback is UTC."""
-              fallback = moment.strftime("%Y-%m-%d %H:%M UTC")
-              return f"<!date^{int(moment.timestamp())}^{{date_short_pretty}} {{time}}|{fallback}>"
+              """Slack renders the time in each reader's own timezone; the fallback is UTC."""
+              fallback = moment.strftime("%H:%M UTC")
+              return f"<!date^{int(moment.timestamp())}^{{time}}|{fallback}>"
 
 
           def duration(start, finish):
+              if not start or not finish:
+                  return None
               seconds = int((finish - start).total_seconds())
               if seconds < 0:
                   return None
@@ -148,49 +186,6 @@ jobs:
               return matches[0]
 
 
-          BLOCKING = {"failure", "timed_out", "startup_failure", "action_required"}
-
-
-          def final_outcome(conclusion, jobs, others=()):
-              """Return (icon, outcome, detail) from the deployment job, not the pipeline.
-
-              ``others`` are the attempt's remaining jobs; a failed one explains why the
-              deployment job never ran.
-              """
-              if not isinstance(conclusion, str) or not conclusion:
-                  raise NotificationError("Missing pipeline conclusion")
-              pipeline = text(conclusion.replace("_", " "))
-              if len(jobs) > 1:
-                  raise NotificationError("Ambiguous deployment job result")
-              blockers = sorted({text(job["name"]) for job in others
-                                 if isinstance(job.get("name"), str) and job.get("conclusion") in BLOCKING})
-              if (not jobs or jobs[0].get("conclusion") == "skipped") and blockers:
-                  return (":no_entry:", "Release blocked before deployment",
-                          f"Failed: {', '.join(blockers[:5])}"
-                          + (f" +{len(blockers) - 5} more" if len(blockers) > 5 else "")
-                          + f". Pipeline: {pipeline}.")
-              if not jobs and not others and conclusion == "action_required":
-                  return (":warning:", "Release needs attention before deployment",
-                          "Pipeline: action required. No jobs ran in this attempt; "
-                          "inspect GitHub Actions before rerunning.")
-              if not jobs:
-                  return (":grey_question:", "Deployment outcome unconfirmed",
-                          f"Pipeline: {pipeline}. No deployment job in this attempt; "
-                          "inspect the run and earlier attempts.")
-              result = jobs[0].get("conclusion")
-              if result == "success":
-                  icon, outcome = ":white_check_mark:", "Deployment succeeded"
-              elif result in {"failure", "timed_out", "action_required", "stale", "startup_failure"}:
-                  icon, outcome = ":x:", "Deployment job failed"
-              elif result == "cancelled":
-                  icon, outcome = ":no_entry_sign:", "Deployment cancelled"
-              elif result == "skipped":
-                  icon, outcome = ":fast_forward:", "Deployment not run"
-              else:
-                  raise NotificationError("Deployment job has no recognized final result")
-              return icon, outcome, f"Deployment job: {result}. Pipeline: {pipeline}."
-
-
           def identity(run):
               run_id, attempt, sha = run["id"], run["run_attempt"], run["head_sha"]
               if (type(run_id) is not int or run_id < 1 or type(attempt) is not int or attempt < 1
@@ -199,27 +194,250 @@ jobs:
               return run_id, attempt, sha
 
 
-          def card(repo, deployment, run, icon, outcome, button, detail, facts=()):
+          BLOCKING = {"failure", "timed_out", "startup_failure", "action_required"}
+          FAILED = {"failure", "timed_out", "action_required", "stale", "startup_failure"}
+          JOB_DONE = {"success": "✅", "failure": "❌", "timed_out": "❌", "startup_failure": "❌",
+                      "action_required": "⚠️", "stale": "⚠️", "cancelled": "🚫", "skipped": "⏭",
+                      "neutral": "✅"}
+
+
+          def state(run, deploy, others, context):
+              """Return (state, detail) for the whole release from the run and its deployment job."""
+              status = run.get("status")
+              if status != "completed":
+                  if deploy and deploy.get("status") == "waiting":
+                      return "approval", None
+                  if deploy and deploy.get("status") == "in_progress":
+                      return "deploying", None
+                  started = any(job.get("status") not in {"queued", "pending", "waiting"} for job in others)
+                  if not started and (status == "pending" or context.get("ahead")):
+                      return "queued", None
+                  return "running", None
+              conclusion = run.get("conclusion")
+              if not isinstance(conclusion, str) or not conclusion:
+                  raise NotificationError("Missing pipeline conclusion")
+              blockers = sorted({text(job["name"], 60) for job in others
+                                 if isinstance(job.get("name"), str) and job.get("conclusion") in BLOCKING})
+              result = deploy.get("conclusion") if deploy else None
+              if result in (None, "skipped") and blockers:
+                  return "blocked", "Failed: " + ", ".join(blockers[:5]) + (
+                      f" +{len(blockers) - 5} more" if len(blockers) > 5 else "")
+              if deploy is None and conclusion == "cancelled" and context.get("superseded_by"):
+                  return "superseded", None
+              if deploy is None:
+                  if conclusion == "action_required" and not others:
+                      return "attention", "No jobs ran; check the run before rerunning."
+                  return "unconfirmed", "The deployment job didn't run in this attempt."
+              if result == "success":
+                  return "released", None
+              if result in FAILED:
+                  return "failed", None
+              if result == "cancelled":
+                  return "cancelled", None
+              if result == "skipped":
+                  return "skipped", None
+              raise NotificationError("Deployment job has no recognized final result")
+
+
+          def job_line(job, deploy_name):
+              name = text(job.get("name") or "job", 60)
+              status, result = job.get("status"), job.get("conclusion")
+              started, finished = timestamp(job.get("started_at")), timestamp(job.get("completed_at"))
+              if status == "completed":
+                  took = duration(started, finished)
+                  icon = JOB_DONE.get(result, "⚠️")
+                  label = f"*{name}*" if icon == "❌" else name
+                  return f"{icon} {label}" + (f" · {took}" if took else "")
+              if status == "waiting":
+                  return f"✋ *{name}* · waiting for approval"
+              if status == "in_progress":
+                  since = f" · since {when(started)}" if started else ""
+                  return (f"🚀 *{name}*{since}" if job.get("name") == deploy_name
+                          else f"⏳ {name} · running")
+              return f"⚪ {name}"
+
+
+          def render(repo, deployment, run, jobs, context):
+              """Build the Slack message for the release's current state."""
               run_id, attempt, sha = identity(run)
+              deploys = [job for job in jobs if job.get("name") == deployment["job"]]
+              if len(deploys) > 1:
+                  raise NotificationError("Ambiguous deployment job result")
+              deploy = deploys[0] if deploys else None
+              others = [job for job in jobs if job.get("name") != deployment["job"]]
+              current, detail = state(run, deploy, others, context)
+
+              actor = (run.get("triggering_actor") or run.get("actor") or {}).get("login")
+              who = text(actor, 40) if isinstance(actor, str) and actor else "Someone"
+              name = text(repo.split("/", 1)[1], 60)
+              short = sha[:7]
+              started = timestamp(run.get("run_started_at") or run.get("created_at"))
+              finished = timestamp(run.get("updated_at")) if run.get("status") == "completed" else None
+              took = duration(started, finished)
+              after = f" after {took}" if took else ""
+              newer = (context.get("superseded_by") or "")[:7]
+              headline = {
+                  "queued": f"⏸ {who}'s {name} ({short}) is queued for production",
+                  "running": f"🚂 {who} is releasing {name} ({short}) to production",
+                  "deploying": f"🚂 {who} is releasing {name} ({short}) to production",
+                  "approval": f"✋ {who}'s release of {name} ({short}) is waiting for approval",
+                  "released": f"✅ {who} released {name} ({short}) to production" + (f" in {took}" if took else ""),
+                  "failed": f"❌ {who}'s release of {name} ({short}) failed{after}",
+                  "blocked": f"⛔ {who}'s release of {name} ({short}) was blocked before deploying",
+                  "cancelled": f"🚫 {who}'s release of {name} ({short}) was cancelled{after}",
+                  "superseded": f"⏭ {name} ({short}) was skipped — the newer {newer} release ships it",
+                  "skipped": f"⏭ {who}'s release of {name} ({short}) finished without deploying",
+                  "attention": f"⚠️ {who}'s release of {name} ({short}) needs attention",
+                  "unconfirmed": f"⚠️ {who}'s release of {name} ({short}) finished, deployment unconfirmed",
+              }[current]
+
               link = f"https://github.com/{repo}/actions/runs/{run_id}/attempts/{attempt}"
-              target = (f"{text(deployment['target'])} | Branch: {text(run['head_branch'])} | "
-                        f"Commit: {sha[:12]} | Attempt: {attempt}")
-              body = "\n".join([f"{icon} *{outcome}* | {text(repo)}", target,
-                                *([" | ".join(facts)] if facts else []), detail])
-              return {
-                  "text": f"{outcome}: {text(repo)}\nTarget: {target}\n{detail}\n<{link}|View release run>",
-                  "blocks": [{
-                      "type": "section",
-                      "text": {"type": "mrkdwn", "text": body},
-                      "accessory": {"type": "button", "url": link,
-                                    "text": {"type": "plain_text", "text": button}},
-                  }],
-                  "unfurl_links": False, "unfurl_media": False,
-              }
+              button = {"type": "button", "url": link,
+                        "text": {"type": "plain_text", "text": "View run"}}
+              if current == "approval":
+                  button.update(text={"type": "plain_text", "text": "Approve"}, style="primary")
+              elif current in {"failed", "blocked", "attention", "unconfirmed"}:
+                  button.update(text={"type": "plain_text", "text": "See what failed"}, style="danger")
+
+              title = text(run.get("display_title") or "Untitled change")
+              summary = [f"*{title}*", f"{text(run['head_branch'], 60)} @ {short} → {text(deployment['target'], 60)}"]
+              ahead = (context.get("ahead") or "")[:7]
+              if current == "queued" and ahead:
+                  summary.append(f"Waiting for {ahead} to finish releasing")
+              if detail:
+                  summary.append(detail)
+
+              steps = [f"✅ Kicked off · {when(started)}" if started else "✅ Kicked off"]
+              if current == "queued":
+                  steps.append("⏸ Waiting in line")
+              steps += [job_line(job, deployment["job"]) for job in jobs[:12]
+                        if not (job.get("conclusion") == "skipped" and job is not deploy)]
+
+              blocks = [
+                  {"type": "section", "text": {"type": "mrkdwn", "text": f"*{headline}*"}},
+                  {"type": "section", "text": {"type": "mrkdwn", "text": "\n".join(summary)},
+                   "accessory": button},
+                  {"type": "section", "text": {"type": "mrkdwn", "text": "\n".join(steps)}},
+              ]
+              shipped = context.get("shipped") or []
+              if len(shipped) > 1:
+                  lines = [f"• {text(item, 90)}" for item in shipped[:6]]
+                  if len(shipped) > 6:
+                      lines.append(f"…and {len(shipped) - 6} more")
+                  blocks.append({"type": "section", "text": {
+                      "type": "mrkdwn", "text": f"*Ships {len(shipped)} changes*\n" + "\n".join(lines)}})
+              footer = [f"Started {when(started)}"] if started else []
+              if finished:
+                  footer.append(f"finished {when(finished)}")
+                  if took:
+                      footer.append(f"took {took}")
+              else:
+                  footer.append("this message updates itself")
+              blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": " · ".join(footer)}]})
+              return current, {"text": headline, "blocks": blocks}
 
 
-          def payload_for(event, repo, config, client):
-              """Build the kicked-off or final card for a workflow_run event, or None to stay silent."""
+          def release_context(client, repo, config, run):
+              """Queue position, the newer run that replaced this one, and the changes it ships."""
+              run_id, _, sha = identity(run)
+              created = timestamp(run.get("created_at"))
+              siblings = [item for item in client.runs(repo, config["branch"])
+                          if item.get("path") == run["path"] and item.get("id") != run_id
+                          and item.get("event") in config["events"] and timestamp(item.get("created_at"))]
+              siblings.sort(key=lambda item: item["created_at"])
+              context = {}
+              if created:
+                  earlier = [item for item in siblings if timestamp(item["created_at"]) < created]
+                  later = [item for item in siblings if timestamp(item["created_at"]) > created]
+                  busy = [item for item in earlier if item.get("status") in {"in_progress", "waiting"}]
+                  if busy:
+                      context["ahead"] = busy[-1].get("head_sha")
+                  if later:
+                      context["superseded_by"] = later[0].get("head_sha")
+                  shipped = [item for item in earlier if item.get("conclusion") == "success"]
+                  if shipped and shipped[-1].get("head_sha") != sha:
+                      try:
+                          commits = client.commits(repo, shipped[-1]["head_sha"], sha)
+                      except NotificationError:
+                          commits = []
+                      titles = [
+                          commit["commit"]["message"].splitlines()[0] for commit in commits
+                          if isinstance(commit, dict) and isinstance(commit.get("commit"), dict)
+                          and isinstance(commit["commit"].get("message"), str)
+                          and commit["commit"]["message"].strip()][::-1]
+                      if titles:
+                          context["shipped"] = titles
+              return context
+
+
+          def metadata(repo, run):
+              run_id, attempt, _ = identity(run)
+              return {"event_type": EVENT_TYPE,
+                      "event_payload": {"repo": repo, "run_id": run_id, "attempt": attempt}}
+
+
+          def same_card(found, wanted):
+              if not isinstance(found, dict) or found.get("event_type") != wanted["event_type"]:
+                  return False
+              payload = found.get("event_payload")
+              return isinstance(payload, dict) and all(
+                  str(payload.get(key)) == str(value) for key, value in wanted["event_payload"].items())
+
+
+          def find_card(client, channel, repo, run):
+              """Return the ts of this run attempt's existing card, or None."""
+              wanted = metadata(repo, run)
+              created = timestamp(run.get("created_at")) or timestamp(run.get("run_started_at"))
+              query = {"channel": channel, "limit": 200, "include_all_metadata": "true"}
+              if created:
+                  query["oldest"] = str(int(created.timestamp()) - 300)
+              for _ in range(5):
+                  response = client.slack("conversations.history", query=query)
+                  for message in response.get("messages") or []:
+                      if isinstance(message, dict) and same_card(message.get("metadata"), wanted):
+                          return message.get("ts")
+                  cursor = (response.get("response_metadata") or {}).get("next_cursor")
+                  if not cursor:
+                      return None
+                  query["cursor"] = cursor
+              return None
+
+
+          def publish(client, channel, repo, run, message, ts=None):
+              """Edit the run's card, or post it once. Slack writes are never retried."""
+              body = dict(message, channel=channel, metadata=metadata(repo, run))
+              ts = ts or find_card(client, channel, repo, run)
+              if ts:
+                  client.slack("chat.update", dict(body, ts=ts))
+                  return ts
+              posted = client.slack("chat.postMessage", dict(body, unfurl_links=False, unfurl_media=False))
+              return posted.get("ts")
+
+
+          def watch(client, channel, repo, config, deployment, run, ts, context, limit=1200,
+                    interval=15, sleep=time.sleep, clock=time.monotonic):
+              """Edit the card as jobs progress until the run completes or the time cap.
+
+              The completed event's observer (serialized behind this one) writes the
+              final state, so this loop stops without touching a completed run.
+              """
+              run_id, attempt, _ = identity(run)
+              deadline = clock() + limit
+              last, updates = None, 0
+              while clock() < deadline:
+                  sleep(interval)
+                  current = client.run(repo, run_id)
+                  if current.get("status") == "completed" or current.get("run_attempt") != attempt:
+                      break
+                  _, message = render(repo, deployment, current, client.jobs(repo, run_id, attempt), context)
+                  if message != last:
+                      publish(client, channel, repo, run, message, ts)
+                      last, updates = message, updates + 1
+              return updates
+
+
+          def handle(event, repo, config, client, **watch_options):
+              """Post or edit the card for one workflow_run event; return a short summary."""
               if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repo):
                   raise NotificationError("Invalid repository configuration")
               run = event["workflow_run"]
@@ -228,95 +446,33 @@ jobs:
               deployment = matching_deployment(run, repo, config)
               if deployment is None:
                   return None
-              action, facts = event["action"], []
-              started = timestamp(run.get("run_started_at"))
-              if action == "in_progress" and run["status"] == "in_progress":
-                  actor = (run.get("triggering_actor") or run.get("actor") or {}).get("login")
-                  if isinstance(actor, str) and actor:
-                      facts.append(f"By {text(actor)}")
-                  if started:
-                      facts.append(f"Started {when(started)}")
-                  return card(repo, deployment, run, ":arrow_forward:", "Release kicked off", "View run",
-                              "Deployment has not yet been confirmed; it may wait for checks or approval.",
-                              facts)
-              if action == "completed" and run["status"] == "completed":
-                  run_id, attempt, _ = identity(run)
-                  attempt_jobs = client.jobs(repo, run_id, attempt)
-                  jobs = [job for job in attempt_jobs if job.get("name") == deployment["job"]]
-                  others = [job for job in attempt_jobs if job.get("name") != deployment["job"]]
-                  icon, outcome, detail = final_outcome(run["conclusion"], jobs, others)
-                  finished = timestamp(run.get("updated_at"))
-                  if finished:
-                      facts.append(f"Finished {when(finished)}")
-                      took = duration(started, finished) if started else None
-                      if took:
-                          facts.append(f"Took {took}")
-                  return card(repo, deployment, run, icon, outcome, "View run", detail, facts)
-              raise NotificationError("Unexpected workflow run activity or status")
-
-
-          def job_card(repo, deployment, run, jobs):
-              """Return (stage, card) for the deployment job's current state, or (None, None)."""
-              matches = [job for job in jobs if job.get("name") == deployment["job"]]
-              if len(matches) > 1:
-                  raise NotificationError("Ambiguous deployment job result")
-              if not matches:
-                  return None, None
-              job = matches[0]
-              if job.get("status") == "waiting":
-                  return "waiting", card(
-                      repo, deployment, run, ":double_vertical_bar:", "Waiting for approval", "Approve",
-                      "The deployment job is waiting for a required reviewer; approve it on the run page.")
-              if job.get("status") == "in_progress":
-                  started = timestamp(job.get("started_at"))
-                  facts = [f"Started {when(started)}"] if started else []
-                  return "running", card(repo, deployment, run, ":rocket:", "Deployment running",
-                                         "View run", "The deployment job has started.", facts)
-              return None, None
-
-
-          def watch(client, webhook, repo, config, run, limit=1200, interval=15,
-                    sleep=time.sleep, clock=time.monotonic):
-              """Poll one attempt's jobs for a bounded time after kickoff.
-
-              workflow_job is not an Actions trigger and these deployment jobs use no
-              environment, so polling is the only Actions-native way to observe an
-              approval wait or the moment the deployment job starts. Each card is sent
-              at most once; the final card comes from the separate completed event.
-              """
-              deployment = matching_deployment(run, repo, config)
+              channel = config.get("slack_channel")
+              if not isinstance(channel, str) or not re.fullmatch(r"[CG][A-Z0-9]{8,12}", channel):
+                  raise NotificationError("Configure slack_channel in release-notifications.json")
+              if event["action"] not in {"requested", "in_progress", "completed"}:
+                  raise NotificationError("Unexpected workflow run activity")
               run_id, attempt, _ = identity(run)
-              deadline = clock() + limit
-              sent = set()
-              while clock() < deadline:
-                  jobs = client.jobs(repo, run_id, attempt)
-                  stage, payload = job_card(repo, deployment, run, jobs)
-                  if stage and stage not in sent:
-                      client.send(webhook, payload)
-                      sent.add(stage)
-                  matches = [job for job in jobs if job.get("name") == deployment["job"]]
-                  if "running" in sent or any(job.get("status") == "completed" for job in matches):
-                      return sent
-                  sleep(interval)
-              return sent
+              context = release_context(client, repo, config, run)
+              current, message = render(repo, deployment, run, client.jobs(repo, run_id, attempt), context)
+              ts = publish(client, channel, repo, run, message)
+              updates = 0
+              if event["action"] == "in_progress" and run.get("status") != "completed":
+                  updates = watch(client, channel, repo, config, deployment, run, ts, context,
+                                  **watch_options)
+              return f"{current}; {updates} live update(s)"
 
 
           def main():
               try:
                   event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
                   config = json.loads(os.environ["RELEASE_CONFIG"])
-                  client = Client(os.environ.get("GH_TOKEN", ""))
-                  repo = os.environ["RELEASE_REPOSITORY"]
-                  payload = payload_for(event, repo, config, client)
-                  if payload is None:
+                  client = Client(os.environ.get("GH_TOKEN", ""),
+                                  os.environ.get("RELEASE_SLACK_BOT_TOKEN", ""))
+                  summary = handle(event, os.environ["RELEASE_REPOSITORY"], config, client)
+                  if summary is None:
                       print("Not an approved production release run; no notification sent.")
-                      return 0
-                  webhook = os.environ.get("RELEASE_SLACK_WEBHOOK", "")
-                  client.send(webhook, payload)
-                  print("Slack confirmed release notification delivery.")
-                  if event["action"] == "in_progress":
-                      stages = watch(client, webhook, repo, config, event["workflow_run"])
-                      print(f"Deployment job stages reported: {', '.join(sorted(stages)) or 'none'}.")
+                  else:
+                      print(f"Slack release card confirmed: {summary}.")
                   return 0
               except (KeyError, TypeError, OSError, ValueError):
                   print("Release notification failed: invalid event or configuration.", file=sys.stderr)
