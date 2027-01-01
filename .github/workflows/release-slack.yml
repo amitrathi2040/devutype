@@ -337,7 +337,17 @@ jobs:
               return current, {"text": headline, "blocks": blocks}
 
 
-          def release_context(client, repo, config, run):
+          def deployed(client, repo, deployment, run):
+              """Whether this run's deployment job succeeded (later jobs may still have failed)."""
+              if run.get("status") != "completed" or type(run.get("id")) is not int \
+                      or type(run.get("run_attempt")) is not int:
+                  return False
+              jobs = client.jobs(repo, run["id"], run["run_attempt"])
+              return any(job.get("name") == deployment["job"] and job.get("conclusion") == "success"
+                         for job in jobs)
+
+
+          def release_context(client, repo, config, run, deployment):
               """Queue position, the newer run that replaced this one, and the changes it ships."""
               run_id, _, sha = identity(run)
               created = timestamp(run.get("created_at"))
@@ -354,10 +364,12 @@ jobs:
                       context["ahead"] = busy[-1].get("head_sha")
                   if later:
                       context["superseded_by"] = later[0].get("head_sha")
-                  shipped = [item for item in earlier if item.get("conclusion") == "success"]
-                  if shipped and shipped[-1].get("head_sha") != sha:
+                  # The last release whose deployment job succeeded, whatever later jobs did.
+                  baseline = next((item for item in reversed(earlier[-5:])
+                                   if deployed(client, repo, deployment, item)), None)
+                  if baseline and baseline.get("head_sha") != sha:
                       try:
-                          commits = client.commits(repo, shipped[-1]["head_sha"], sha)
+                          commits = client.commits(repo, baseline["head_sha"], sha)
                       except NotificationError:
                           commits = []
                       titles = [
@@ -400,7 +412,8 @@ jobs:
                   if not cursor:
                       return None
                   query["cursor"] = cursor
-              return None
+              # A truncated search is not proof the card is absent; posting could duplicate it.
+              raise NotificationError("Slack card search incomplete")
 
 
           def publish(client, channel, repo, run, message, ts=None):
@@ -452,11 +465,17 @@ jobs:
               if event["action"] not in {"requested", "in_progress", "completed"}:
                   raise NotificationError("Unexpected workflow run activity")
               run_id, attempt, _ = identity(run)
-              context = release_context(client, repo, config, run)
+              if event["action"] != "completed":
+                  # Observers can start late; never paint an old snapshot over a newer state.
+                  run = client.run(repo, run_id)
+                  if run.get("run_attempt") != attempt:
+                      return "superseded by a newer attempt; no change"
+                  identity(run)
+              context = release_context(client, repo, config, run, deployment)
               current, message = render(repo, deployment, run, client.jobs(repo, run_id, attempt), context)
               ts = publish(client, channel, repo, run, message)
               updates = 0
-              if event["action"] == "in_progress" and run.get("status") != "completed":
+              if run.get("status") != "completed" and event["action"] == "in_progress":
                   updates = watch(client, channel, repo, config, deployment, run, ts, context,
                                   **watch_options)
               return f"{current}; {updates} live update(s)"
