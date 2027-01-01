@@ -57,7 +57,28 @@ jobs:
                   raise NotificationError("Remote redirect refused")
 
 
+          class KeepRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+
           EVENT_TYPE = "release_train"
+          LOG_HOSTS = (".blob.core.windows.net", ".actions.githubusercontent.com")
+          LOG_LIMIT = 4 * 1024 * 1024
+          # Fixed patterns only; log text itself never reaches Slack.
+          FAILURE_PATTERNS = (
+              ("setting", re.compile(
+                  r"deployment_token was not provided|apitoken is invalid|bad credentials"
+                  r"|resource not accessible by integration|invalid (?:api |deployment )?token"
+                  r"|(?:secret|token)\S* (?:is )?(?:not (?:found|set|provided)|missing|expired)"
+                  r"|authentication failed|unauthorized|permission denied"
+                  r"|(?:http|status code:?) ?40[13]\b", re.IGNORECASE)),
+              ("temporary", re.compile(
+                  r"etimedout|econnreset|econnrefused|network is unreachable|could not resolve host"
+                  r"|service unavailable|(?:http|status code:?) ?50[234]\b|rate limit exceeded"
+                  r"|runner has received a shutdown signal|lost communication with the server",
+                  re.IGNORECASE)),
+          )
 
 
           class Client:
@@ -87,6 +108,33 @@ jobs:
                       "Accept": "application/vnd.github+json",
                       "X-GitHub-Api-Version": "2022-11-28",
                   })
+
+              def job_log(self, repo, job_id):
+                  """Failed job log text (capped), or None; the signed log URL is never logged."""
+                  if not self.token or type(job_id) is not int or job_id < 1:
+                      return None
+                  request = urllib.request.Request(
+                      f"https://api.github.com/repos/{repo}/actions/jobs/{job_id}/logs",
+                      headers={"Authorization": f"Bearer {self.token}",
+                               "Accept": "application/vnd.github+json",
+                               "X-GitHub-Api-Version": "2022-11-28"})
+                  opener = urllib.request.build_opener(KeepRedirect)
+                  try:
+                      opener.open(request, timeout=30).close()
+                      return None
+                  except urllib.error.HTTPError as error:
+                      location = error.headers.get("Location", "") if error.code in {301, 302, 307} else ""
+                  except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+                      return None
+                  parsed = urllib.parse.urlsplit(location)
+                  if parsed.scheme != "https" or not (parsed.hostname or "").endswith(LOG_HOSTS):
+                      return None
+                  try:
+                      # No Authorization header: the signed URL carries its own access.
+                      with self.opener.open(urllib.request.Request(location), timeout=30) as response:
+                          return response.read(LOG_LIMIT).decode("utf-8", "replace")
+                  except (urllib.error.URLError, TimeoutError, OSError, ValueError, NotificationError):
+                      return None
 
               def jobs(self, repo, run_id, attempt):
                   rows = []
@@ -289,6 +337,49 @@ jobs:
               return f"⚪ {name}"
 
 
+          def classify_failure(log):
+              if log is None:
+                  return "unclassified"
+              for kind, pattern in FAILURE_PATTERNS:
+                  if pattern.search(log):
+                      return kind
+              return "code"
+
+
+          def failed_job(jobs):
+              return next((job for job in jobs if job.get("status") == "completed"
+                           and job.get("conclusion") in {"failure", "timed_out"}), None)
+
+
+          def fix_link(repo, run, job):
+              """Prefilled issue for Copilot; nothing is created or dispatched until the owner acts."""
+              run_id, attempt, sha = identity(run)
+              steps = job.get("steps") if isinstance(job.get("steps"), list) else []
+              step = next((item.get("name") for item in steps if isinstance(item, dict)
+                           and item.get("conclusion") == "failure" and isinstance(item.get("name"), str)),
+                          None)
+              where = " ".join(f"{job.get('name') or 'job'}{' > ' + step if step else ''}".split())[:120]
+              body = "\n".join([
+                  f"The production release of {sha[:7]} failed at: {where}",
+                  f"Run: https://github.com/{repo}/actions/runs/{run_id}/attempts/{attempt}",
+                  "",
+                  "Copilot: diagnose the failure from the run log and open a fix PR.",
+                  "If the cause is a setting or secret rather than code, explain that here instead "
+                  "of changing code. Do not merge, rerun or deploy.",
+              ])
+              query = urllib.parse.urlencode({"title": f"Fix failed release {sha[:7]}: {where}",
+                                              "body": body, "assignees": "Copilot"})
+              return f"https://github.com/{repo}/issues/new?{query}"
+
+
+          FAILURE_HINTS = {
+              "setting": "🔑 *Likely a setting, not code:* a deployment token or credential was "
+                         "rejected. Check this repository's secrets and environments, then re-run.",
+              "temporary": "🔁 *Looks temporary* (network, runner or rate limit). Re-run from the run "
+                           "page; re-running a production deploy needs your approval.",
+          }
+
+
           def render(repo, deployment, run, jobs, context):
               """Build the Slack message for the release's current state."""
               run_id, attempt, sha = identity(run)
@@ -360,6 +451,14 @@ jobs:
                    "accessory": button},
                   {"type": "section", "text": {"type": "mrkdwn", "text": "\n".join(steps)}},
               ]
+              kind = context.get("failure_kind")
+              failing = failed_job(jobs)
+              if current in {"failed", "blocked"} and kind and failing:
+                  hint = FAILURE_HINTS.get(kind) or (
+                      f"🛠 <{fix_link(repo, run, failing)}|Fix with Copilot> · opens a prefilled issue; "
+                      "assign Copilot there to start a fix PR (uses Copilot credits). "
+                      "Nothing merges without you.")
+                  blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": hint}})
               shipped = context.get("shipped") or []
               if len(shipped) > 1:
                   lines = [f"• {change_link(repo, item, limit=90)}" for item in shipped[:6]]
@@ -515,7 +614,11 @@ jobs:
                       return "superseded by a newer attempt; no change"
                   identity(run)
               context = release_context(client, repo, config, run, deployment)
-              current, message = render(repo, deployment, run, client.jobs(repo, run_id, attempt), context)
+              jobs = client.jobs(repo, run_id, attempt)
+              failing = failed_job(jobs) if run.get("status") == "completed" else None
+              if failing:
+                  context["failure_kind"] = classify_failure(client.job_log(repo, failing.get("id")))
+              current, message = render(repo, deployment, run, jobs, context)
               ts = publish(client, channel, repo, run, message)
               updates = 0
               if run.get("status") != "completed" and event["action"] == "in_progress":
