@@ -2,27 +2,26 @@
 # Slack release notifications
 
 The independent [release observer](.github/workflows/release-slack.yml) reports
-pipeline starts and deployment-job outcomes for both Azure deployment workflows
-on production pushes to `master`. It excludes PR previews and cleanup runs.
-The two identically named workflows are distinguished by file path and target.
+releases of the Azure Static Web Apps workflow on production pushes to
+`master`. It excludes PR previews and cleanup runs.
 
-A Slack administrator creates an incoming webhook for an approved release
-channel, then a repository administrator stores it directly as the repository
-Actions secret `RELEASE_SLACK_WEBHOOK`. Never paste it into chat, issues, code or
-logs. Merge the observer to the default branch and enable Actions; this change
-does not configure a webhook or perform live delivery.
+The observer posts with the Slack bot's token, stored as the repository Actions
+secret `RELEASE_SLACK_BOT_TOKEN` (never paste it into chat, issues, code or
+logs). The channel id comes from amitrathi2040/ai-workspace's
+`release-notifications.json`. If the secret is missing, the observer run fails
+visibly; the deployment itself is unaffected.
 
-Each production release posts short cards to the release channel in sequence:
-kicked off (who and when), waiting for approval (an Approve button that opens
-the run), deployment running, and the final outcome with finish time and
-duration. A failed earlier job is reported as blocked before deployment.
-Start messages mean the pipeline is running, not that upload has begun. Outcome
-messages identify the target, commit, attempt and Actions link; skipped or
-missing deployment jobs are not success. Notification errors fail only the
-observer, not deployment. It never retries uncertain writes; check Slack before
-manually rerunning to avoid duplicates. Verify the next authorized production
-push sends start/outcome messages for each workflow and PR runs send none.
-These alerts are not uptime monitoring.
+Each production release gets **one** Slack card that edits itself, like
+GitHub's Hubot ChatOps: `🚂 amitrathi2040 is releasing devutype (302c0c3) to
+production`, then `✅ … released … in 3m 20s` or `❌ … failed after 1m 37s`.
+Below the first line are the PR title, a job checklist that updates every 15
+seconds, and one button (View run, Approve or See what failed). A merge made
+while another release is running shows as `⏸ queued`. If a newer merge replaces
+it, it shows as skipped because that release ships it. A failed earlier job is
+reported as blocked before deploying. The card reports the deployment job's
+result, not the whole pipeline's, and success isn't uptime monitoring.
+Notification errors fail only the observer, and uncertain Slack writes are
+never retried.
 
 The workflow is generated from amitrathi2040/ai-workspace's
 `release-notifications.json` and `release_notify.py` using
