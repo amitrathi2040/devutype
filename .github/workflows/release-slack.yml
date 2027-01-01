@@ -1,0 +1,191 @@
+# Managed by ai-workspace onboard_releases.py
+name: Release deployment Slack notifications
+on:
+  workflow_run:
+    workflows: ["Azure Static Web Apps CI/CD"]
+    branches: ["master"]
+    types: [in_progress, completed]
+permissions:
+  actions: read
+jobs:
+  notify:
+    if: github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Send release status to Slack
+        env:
+          RELEASE_REPOSITORY: ${{ github.repository }}
+          RELEASE_CONFIG: "{\"branch\":\"master\",\"events\":[\"push\"],\"deployments\":[{\"path\":\".github/workflows/azure-static-web-apps.yml\",\"workflow\":\"Azure Static Web Apps CI/CD\",\"job\":\"Build and Deploy Job\",\"target\":\"DevuType production (azure-static-web-apps.yml)\"},{\"path\":\".github/workflows/azure-static-web-apps-mango-mud-0b62b8d10.yml\",\"workflow\":\"Azure Static Web Apps CI/CD\",\"job\":\"Build and Deploy Job\",\"target\":\"DevuType mango-mud-0b62b8d10 production\"}]}"
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SLACK_WEBHOOK: ${{ secrets.RELEASE_SLACK_WEBHOOK }}
+        run: |
+          python3 - <<'PY'
+          #!/usr/bin/env python3
+          """Notify Slack about an explicitly selected production release workflow run."""
+
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+
+          class NotificationError(Exception):
+              """Diagnostics must not contain credentials, response bodies or secret URLs."""
+
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  raise NotificationError("Remote redirect refused")
+
+
+          class Client:
+              def __init__(self, token):
+                  self.token = token
+                  self.opener = urllib.request.build_opener(NoRedirect)
+
+              def request(self, url, payload=None):
+                  headers = {"Content-Type": "application/json"}
+                  if payload is None:
+                      headers.update({
+                          "Authorization": f"Bearer {self.token}",
+                          "Accept": "application/vnd.github+json",
+                          "X-GitHub-Api-Version": "2022-11-28",
+                      })
+                  request = urllib.request.Request(
+                      url, None if payload is None else json.dumps(payload).encode(),
+                      headers, method="GET" if payload is None else "POST",
+                  )
+                  try:
+                      with self.opener.open(request, timeout=30) as response:
+                          if payload is None:
+                              return json.load(response)
+                          if response.read(1024).strip() != b"ok":
+                              raise NotificationError("Slack did not confirm delivery")
+                          return None
+                  except urllib.error.HTTPError as error:
+                      raise NotificationError(f"Remote request failed: HTTP {error.code}") from None
+                  except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+                      raise NotificationError("Remote transport or response failure") from None
+
+              def jobs(self, repo, run_id, attempt):
+                  if not self.token:
+                      raise NotificationError("Missing GitHub Actions read token")
+                  rows = []
+                  for page in range(1, 11):
+                      response = self.request(
+                          f"https://api.github.com/repos/{repo}/actions/runs/{run_id}"
+                          f"/attempts/{attempt}/jobs?per_page=100&page={page}"
+                      )
+                      batch = response.get("jobs") if isinstance(response, dict) else None
+                      if not isinstance(batch, list) or any(not isinstance(job, dict) for job in batch):
+                          raise NotificationError("GitHub returned invalid jobs")
+                      rows.extend(batch)
+                      if len(batch) < 100:
+                          return rows
+                  raise NotificationError("Job collection limit reached")
+
+              def send(self, webhook, payload):
+                  parsed = urllib.parse.urlsplit(webhook)
+                  if (parsed.scheme != "https" or parsed.netloc != "hooks.slack.com"
+                          or not re.fullmatch(r"/services/[A-Za-z0-9]+/[A-Za-z0-9]+/[A-Za-z0-9]+",
+                                              parsed.path)
+                          or parsed.query or parsed.fragment):
+                      raise NotificationError("Configure the RELEASE_SLACK_WEBHOOK repository secret")
+                  self.request(webhook, payload)
+
+
+          def text(value):
+              value = " ".join(str(value).split())[:180]
+              return (value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                      .translate(str.maketrans("", "", "*_`~|")))
+
+
+          def payload_for(event, repo, config, client):
+              if not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repo):
+                  raise NotificationError("Invalid repository configuration")
+              run = event["workflow_run"]
+              if (event["repository"]["full_name"] != repo
+                      or run["head_repository"]["full_name"] != repo
+                      or run["head_branch"] != config["branch"]
+                      or run["event"] not in config["events"]):
+                  return None
+              matches = [item for item in config["deployments"] if item["path"] == run["path"]]
+              if not matches:
+                  return None
+              if len(matches) != 1:
+                  raise NotificationError("Ambiguous deployment configuration")
+              deployment = matches[0]
+              run_id, attempt, sha = run["id"], run["run_attempt"], run["head_sha"]
+              if (type(run_id) is not int or run_id < 1 or type(attempt) is not int or attempt < 1
+                      or not isinstance(sha, str) or not re.fullmatch(r"[a-fA-F0-9]{40}", sha)):
+                  raise NotificationError("Invalid workflow run identity")
+              action = event["action"]
+              if action == "in_progress" and run["status"] == "in_progress":
+                  outcome = "Release pipeline started"
+                  detail = "Deployment has not yet been confirmed; it may wait for checks or approval."
+              elif action == "completed" and run["status"] == "completed":
+                  conclusion = run["conclusion"]
+                  if not isinstance(conclusion, str) or not conclusion:
+                      raise NotificationError("Missing pipeline conclusion")
+                  pipeline = text(conclusion.replace("_", " "))
+                  jobs = [job for job in client.jobs(repo, run_id, attempt)
+                          if job.get("name") == deployment["job"]]
+                  if len(jobs) > 1:
+                      raise NotificationError("Ambiguous deployment job result")
+                  if not jobs:
+                      outcome = "Deployment outcome unconfirmed"
+                      detail = (f"Pipeline: {pipeline}. No deployment job in this attempt; "
+                                "inspect the run and earlier attempts.")
+                  else:
+                      result = jobs[0].get("conclusion")
+                      if result == "success":
+                          outcome = "Deployment succeeded"
+                      elif result in {"failure", "timed_out", "action_required", "stale", "startup_failure"}:
+                          outcome = "Deployment job failed"
+                      elif result == "cancelled":
+                          outcome = "Deployment cancelled"
+                      elif result == "skipped":
+                          outcome = "Deployment not run"
+                      else:
+                          raise NotificationError("Deployment job has no recognized final result")
+                      detail = f"Deployment job: {result}. Pipeline: {pipeline}."
+              else:
+                  raise NotificationError("Unexpected workflow run activity or status")
+              link = f"https://github.com/{repo}/actions/runs/{run_id}/attempts/{attempt}"
+              message = (
+                  f"{outcome}: {text(repo)}\n"
+                  f"Target: {text(deployment['target'])} | Branch: {text(run['head_branch'])} | "
+                  f"Commit: {sha[:12]} | Attempt: {attempt}\n"
+                  f"{detail}\n<{link}|View release run>"
+              )
+              return {"text": message, "unfurl_links": False, "unfurl_media": False}
+
+
+          def main():
+              try:
+                  event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+                  config = json.loads(os.environ["RELEASE_CONFIG"])
+                  client = Client(os.environ.get("GH_TOKEN", ""))
+                  payload = payload_for(event, os.environ["RELEASE_REPOSITORY"], config, client)
+                  if payload is None:
+                      print("Not an approved production release run; no notification sent.")
+                      return 0
+                  client.send(os.environ.get("RELEASE_SLACK_WEBHOOK", ""), payload)
+                  print("Slack confirmed release notification delivery.")
+                  return 0
+              except (KeyError, TypeError, OSError, ValueError):
+                  print("Release notification failed: invalid event or configuration.", file=sys.stderr)
+                  return 1
+              except NotificationError as error:
+                  print(f"Release notification failed: {error}.", file=sys.stderr)
+                  return 1
+
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          PY
